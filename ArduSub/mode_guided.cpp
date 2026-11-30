@@ -698,7 +698,7 @@ void ModeGuided::guided_angle_control_run()
     // constrain climb rate
     float climb_rate_cms = constrain_float(guided_angle_state.climb_rate_cms, -sub.wp_nav.get_default_speed_down_cms(), sub.wp_nav.get_default_speed_up_cms());
 
-    // check for timeout - set lean angles and climb rate to zero if no updates received for 3 seconds
+    // check for timeout - set lean angles and climb rate to zero if no updates received for 1 second
     uint32_t tnow = AP_HAL::millis();
     if (tnow - guided_angle_state.update_time_ms > GUIDED_ATTITUDE_TIMEOUT_MS) {
         roll_in = 0.0f;
@@ -708,6 +708,10 @@ void ModeGuided::guided_angle_control_run()
 
     // set motors to full range
     motors.set_desired_spool_state(AP_Motors::DesiredSpoolState::THROTTLE_UNLIMITED);
+
+    // no translational control in this submode, clear any forward/lateral left by a previous submode
+    motors.set_lateral(0.0f);
+    motors.set_forward(0.0f);
 
     // call attitude controller
     attitude_control->input_euler_angle_roll_pitch_yaw_cd(roll_in, pitch_in, yaw_in, true);
