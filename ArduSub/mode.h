@@ -281,6 +281,7 @@ private:
     void guided_vel_control_start();
     void guided_posvelaccel_control_start();
     void guided_angle_control_start();
+    void guided_yaw_rate_timeout_check();
 };
 
 

@@ -458,6 +458,8 @@ void ModeGuided::guided_pos_control_run()
         return;
     }
 
+    guided_yaw_rate_timeout_check();
+
     // process pilot's yaw input
     float target_yaw_rate = 0;
     if (!sub.failsafe.pilot_input) {
@@ -524,6 +526,8 @@ void ModeGuided::guided_vel_control_run()
         position_control->NE_init_controller();
         return;
     }
+
+    guided_yaw_rate_timeout_check();
 
     // process pilot's yaw input
     float target_yaw_rate = 0;
@@ -597,6 +601,8 @@ void ModeGuided::guided_posvelaccel_control_run()
         position_control->NE_init_controller();
         return;
     }
+
+    guided_yaw_rate_timeout_check();
 
     // process pilot's yaw input
     float target_yaw_rate = 0;
@@ -709,6 +715,18 @@ void ModeGuided::guided_angle_control_run()
     // call position controller
     position_control->D_set_pos_target_from_climb_rate_cms(climb_rate_cms);
     position_control->D_update_controller();
+}
+
+// guided_yaw_rate_timeout_check - hold current heading if a yaw rate only target has not been updated for 3 seconds
+void ModeGuided::guided_yaw_rate_timeout_check()
+{
+    if (!sub.yaw_rate_only || AP_HAL::millis() - update_time_ms <= GUIDED_VEL_TIMEOUT_MS) {
+        return;
+    }
+    sub.yaw_rate_only = false;
+    sub.yaw_look_at_heading = ahrs.yaw_sensor;
+    sub.yaw_look_at_heading_slew = AUTO_YAW_SLEW_RATE;
+    set_auto_yaw_mode(AUTO_YAW_LOOK_AT_HEADING);
 }
 
 // Guided Limit code
