@@ -16,6 +16,7 @@ from math import radians
 
 from pymavlink import mavextra
 from pymavlink import mavutil
+from pymavlink import quaternion
 
 import vehicle_test_suite
 
@@ -860,6 +861,72 @@ class AutoTestSub(vehicle_test_suite.TestSuite):
             if abs(m.yawspeed) > 0.05 or heading_delta > 5:
                 raise NotAchievedException(
                     f"Still yawing after timeout (yawspeed={m.yawspeed:.2f} heading_delta={heading_delta:.1f})")
+
+        self.change_mode('MANUAL')
+        self.disarm_vehicle()
+
+    def GuidedAttitudeThrustTimeout(self):
+        '''Check GUIDED attitude target does not keep previous horizontal thrust'''
+        self.change_mode('GUIDED')
+        self.wait_ready_to_arm()
+        self.arm_vehicle()
+
+        type_mask = (MAV_POS_TARGET_TYPE_MASK.POS_IGNORE |
+                     MAV_POS_TARGET_TYPE_MASK.ACC_IGNORE |
+                     MAV_POS_TARGET_TYPE_MASK.YAW_IGNORE |
+                     MAV_POS_TARGET_TYPE_MASK.YAW_RATE_IGNORE)
+        tstart = self.get_sim_time()
+        while self.get_sim_time_cached() - tstart < 6:
+            self.mav.mav.set_position_target_local_ned_send(
+                0,  # timestamp
+                1,  # target system_id
+                1,  # target component id
+                mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+                type_mask,
+                0, 0, 0,  # position
+                1.0, 0, 0,  # velocity
+                0, 0, 0,  # acceleration
+                0,  # yaw
+                0,  # yaw rate
+            )
+            self.delay_sim_time(0.1, reason='target update interval')
+        m = self.assert_receive_message('LOCAL_POSITION_NED')
+        groundspeed = math.sqrt(m.vx**2 + m.vy**2)
+        self.progress(f"groundspeed={groundspeed:.2f}")
+        if groundspeed < 0.5:
+            raise NotAchievedException(f"Did not move (groundspeed={groundspeed:.2f})")
+
+        yaw = self.assert_receive_message('ATTITUDE').yaw
+        q = quaternion.QuaternionBase([0, 0, yaw])
+        att_type_mask = (mavutil.mavlink.ATTITUDE_TARGET_TYPEMASK_BODY_ROLL_RATE_IGNORE |
+                         mavutil.mavlink.ATTITUDE_TARGET_TYPEMASK_BODY_PITCH_RATE_IGNORE |
+                         mavutil.mavlink.ATTITUDE_TARGET_TYPEMASK_BODY_YAW_RATE_IGNORE)
+        tstart = self.get_sim_time()
+        while self.get_sim_time_cached() - tstart < 1:
+            self.mav.mav.set_attitude_target_send(
+                0,  # timestamp
+                1,  # target system_id
+                1,  # target component id
+                att_type_mask,
+                q,
+                0, 0, 0,  # (ignored) attitude rate targets
+                0.5,  # thrust
+            )
+            self.delay_sim_time(0.1, reason='target update interval')
+
+        # wait for 1s attitude timeout to expire and vehicle to settle
+        self.delay_sim_time(4, reason='guided attitude timeout and settle')
+
+        tstart = self.get_sim_time()
+        while self.get_sim_time_cached() - tstart < 5:
+            m = self.assert_receive_message('LOCAL_POSITION_NED')
+            groundspeed = math.sqrt(m.vx**2 + m.vy**2)
+            if groundspeed > 0.15:
+                raise NotAchievedException(f"Still moving after timeout (groundspeed={groundspeed:.2f})")
+            m = self.assert_receive_message('SERVO_OUTPUT_RAW')
+            horizontal = [m.servo1_raw, m.servo2_raw, m.servo3_raw, m.servo4_raw]  # vectored frame: 1-4 horizontal
+            if any(abs(pwm - 1500) > 60 for pwm in horizontal):
+                raise NotAchievedException(f"Horizontal thrusters still active after timeout ({horizontal})")
 
         self.change_mode('MANUAL')
         self.disarm_vehicle()
@@ -2006,6 +2073,7 @@ class AutoTestSub(vehicle_test_suite.TestSuite):
             self.MotorThrustHoverParameterIgnore,
             self.SET_POSITION_TARGET_GLOBAL_INT,
             self.GuidedYawRateTimeout,
+            self.GuidedAttitudeThrustTimeout,
             self.TestLogDownloadMAVProxy,
             self.TestLogDownloadMAVProxyNetwork,
             self.TestLogDownloadLogRestart,
