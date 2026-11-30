@@ -22,6 +22,7 @@ import vehicle_test_suite
 from pysim import util
 from vehicle_test_suite import AltFrame
 from vehicle_test_suite import Location
+from vehicle_test_suite import MAV_POS_TARGET_TYPE_MASK
 from vehicle_test_suite import NotAchievedException
 
 # get location of scripts
@@ -814,6 +815,52 @@ class AutoTestSub(vehicle_test_suite.TestSuite):
             self.progress(f"delta={delta} (want >10)")
             if delta > 10:
                 break
+        self.change_mode('MANUAL')
+        self.disarm_vehicle()
+
+    def GuidedYawRateTimeout(self):
+        '''Check GUIDED yaw rate only target stops after timeout'''
+        self.change_mode('GUIDED')
+        self.wait_ready_to_arm()
+        self.arm_vehicle()
+
+        type_mask = (MAV_POS_TARGET_TYPE_MASK.POS_IGNORE |
+                     MAV_POS_TARGET_TYPE_MASK.ACC_IGNORE |
+                     MAV_POS_TARGET_TYPE_MASK.YAW_IGNORE)
+        max_yawspeed = 0
+        tstart = self.get_sim_time()
+        while self.get_sim_time_cached() - tstart < 5:
+            self.mav.mav.set_position_target_local_ned_send(
+                0,  # timestamp
+                1,  # target system_id
+                1,  # target component id
+                mavutil.mavlink.MAV_FRAME_LOCAL_NED,
+                type_mask,
+                0, 0, 0,  # position
+                0.5, 0, 0,  # velocity
+                0, 0, 0,  # acceleration
+                0,  # yaw
+                0.3,  # yaw rate
+            )
+            m = self.assert_receive_message('ATTITUDE')
+            max_yawspeed = max(max_yawspeed, m.yawspeed)
+            self.delay_sim_time(0.1, reason='target update interval')
+        self.progress(f"max yawspeed={max_yawspeed:.2f}")
+        if max_yawspeed < 0.2:
+            raise NotAchievedException(f"Did not yaw (max yawspeed={max_yawspeed:.2f})")
+
+        # wait for 3s timeout to expire and vehicle to settle
+        self.delay_sim_time(5, reason='guided timeout and settle')
+
+        start_heading = degrees(self.assert_receive_message('ATTITUDE').yaw)
+        tstart = self.get_sim_time()
+        while self.get_sim_time_cached() - tstart < 5:
+            m = self.assert_receive_message('ATTITUDE')
+            heading_delta = abs((degrees(m.yaw) - start_heading + 180) % 360 - 180)
+            if abs(m.yawspeed) > 0.05 or heading_delta > 5:
+                raise NotAchievedException(
+                    f"Still yawing after timeout (yawspeed={m.yawspeed:.2f} heading_delta={heading_delta:.1f})")
+
         self.change_mode('MANUAL')
         self.disarm_vehicle()
 
@@ -1958,6 +2005,7 @@ class AutoTestSub(vehicle_test_suite.TestSuite):
             self.mission_NAV_LOITER_TURNS_ccw,
             self.MotorThrustHoverParameterIgnore,
             self.SET_POSITION_TARGET_GLOBAL_INT,
+            self.GuidedYawRateTimeout,
             self.TestLogDownloadMAVProxy,
             self.TestLogDownloadMAVProxyNetwork,
             self.TestLogDownloadLogRestart,
