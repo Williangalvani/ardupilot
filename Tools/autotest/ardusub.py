@@ -1933,6 +1933,509 @@ class AutoTestSub(vehicle_test_suite.TestSuite):
 
         self.disarm_vehicle()
 
+    def rtl_text_seen(self, text):
+        '''return True if exactly text has been received in the STATUSTEXT collection'''
+        return any(text == m.text for m in self.context_collection('STATUSTEXT'))
+
+    def rtl_text_count(self, text):
+        '''return the number of times exactly text has been received in the STATUSTEXT collection'''
+        return sum(1 for m in self.context_collection('STATUSTEXT') if text == m.text)
+
+    def rtl_bearing(self, loc1, loc2):
+        '''return bearing in degrees from loc1 to loc2'''
+        lat1 = self.get_lat_attr(loc1) * 1e-7
+        lat2 = self.get_lat_attr(loc2) * 1e-7
+        dlon = (self.get_lon_attr(loc2) - self.get_lon_attr(loc1)) * 1e-7
+        return math.degrees(math.atan2(dlon * math.cos(math.radians(lat1)), lat2 - lat1)) % 360
+
+    def rtl_watch(self, done, check=None, heading_check=None, reference=None, timeout=120):
+        '''sample depth relative to home and true horizontal distance to
+        reference (default home), passing each sample to check, until
+        done returns True for a sample.  Returns that sample.
+        heading_check is passed the distance, heading and bearing to reference'''
+        if reference is None:
+            reference = self.poll_home_position()
+        self.assert_receive_message('SIMSTATE')
+        tstart = self.get_sim_time()
+        while True:
+            if self.get_sim_time_cached() - tstart > timeout:
+                raise NotAchievedException("Timeout watching RTL")
+            m = self.assert_receive_message('GLOBAL_POSITION_INT')
+            depth = m.relative_alt * 0.001
+            simstate = self.mav.messages['SIMSTATE']
+            distance = self.get_distance_int(reference, simstate)
+            if check is not None:
+                check(depth, distance)
+            if heading_check is not None:
+                heading_check(distance, m.hdg * 0.01, self.rtl_bearing(simstate, reference))
+            if done(depth, distance):
+                self.progress(f"depth={depth:.2f}m distance={distance:.2f}m")
+                return depth, distance
+
+    def rtl_start(self, depth, distance):
+        '''arm, dive to depth and move distance metres away from home'''
+        self.context_collect('STATUSTEXT')
+        self.context_set_message_rate_hz('GLOBAL_POSITION_INT', 10)
+        self.context_set_message_rate_hz('SIMSTATE', 10)
+        self.dive(depth, mode='ALT_HOLD')
+        self.set_rc(Joystick.Forward, 1800)
+        self.wait_distance_to_home(distance, distance + 20, timeout=120, use_cached_home=False)
+        self.set_rc(Joystick.Forward, 1500)
+        self.delay_sim_time(3, reason="vehicle to stop")
+
+    def rtl_wait_arrived_at_surface(self, wp_radius):
+        '''wait for RTL to arrive home, staying at the surface'''
+        min_depth = 0
+
+        def check_surface(depth, distance):
+            nonlocal min_depth
+            if depth < -1:
+                raise NotAchievedException(f"Left the surface: depth={depth:.2f}m")
+            min_depth = min(min_depth, depth)
+
+        depth, distance = self.rtl_watch(
+            lambda depth, distance: self.rtl_text_seen("RTL: arrived"),
+            check=check_surface,
+            timeout=120,
+        )
+        self.progress(f"Deepest point returning at the surface: {min_depth:.2f}m")
+        if distance > wp_radius + 1:
+            raise NotAchievedException(f"Arrived {distance:.2f}m from home")
+
+    def RTL(self):
+        '''Test RTL returns home in a straight line to the surface'''
+        self.context_push()
+        wp_radius = self.get_parameter('WP_RADIUS_M')
+        self.rtl_start(-10, 35)
+
+        start_depth, start_distance = self.rtl_watch(lambda depth, distance: True)
+        self.progress(f"Heading entering RTL: {self.assert_receive_message('GLOBAL_POSITION_INT').hdg * 0.01:.0f}")
+        min_distance = start_distance
+        shallowest = start_depth
+        max_line_error = 0
+        self.change_mode(6)
+        self.wait_statustext("RTL: returning$", regex=True, check_context=True)
+
+        def check_line(depth, distance):
+            nonlocal min_distance, shallowest, max_line_error
+            if distance > min_distance + 1:
+                raise NotAchievedException(f"Moving away from home: {distance:.2f}m > {min_distance:.2f}m")
+            if depth < shallowest - 0.5:
+                raise NotAchievedException(f"Descending: {depth:.2f}m < {shallowest:.2f}m")
+            min_distance = min(min_distance, distance)
+            shallowest = max(shallowest, depth)
+            if start_distance - distance < 3:
+                return
+            line_error = abs(depth / start_depth - distance / start_distance)
+            if line_error > 0.1:
+                raise NotAchievedException(
+                    f"Not on the line from ({start_distance:.2f}m, {start_depth:.2f}m) to home: "
+                    f"distance={distance:.2f}m depth={depth:.2f}m error={line_error:.2f}"
+                )
+            max_line_error = max(max_line_error, line_error)
+
+        max_track_heading_error = 0
+        max_held_heading_change = 0
+
+        def check_track_heading(distance, heading, bearing):
+            nonlocal max_track_heading_error
+            if start_distance - distance < 5 or distance < 5:
+                return
+            error = self.heading_delta(heading, bearing)
+            if error > 10:
+                raise NotAchievedException(f"Not facing home: heading={heading:.0f} bearing={bearing:.0f}")
+            max_track_heading_error = max(max_track_heading_error, error)
+
+        def check_heading_held(heading, held_heading):
+            nonlocal max_held_heading_change
+            change = self.heading_delta(heading, held_heading)
+            if change > 10:
+                raise NotAchievedException(f"Heading changed from {held_heading:.0f} to {heading:.0f}")
+            max_held_heading_change = max(max_held_heading_change, change)
+
+        self.rtl_watch(
+            lambda depth, distance: distance < start_distance - 10,
+            check=check_line,
+            heading_check=check_track_heading,
+            timeout=120,
+        )
+
+        m = self.assert_receive_message('GLOBAL_POSITION_INT')
+        self.progress(f"Horizontal speed on the way home with default RTL_SPEED_MS: {math.hypot(m.vx, m.vy) * 0.01:.2f}m/s")
+
+        self.progress("Checking pilot yaw is ignored on the way home")
+        leg_heading = m.hdg * 0.01
+
+        def check_leg_yaw_stick(distance, heading, bearing):
+            check_track_heading(distance, heading, bearing)
+            check_heading_held(heading, leg_heading)
+
+        self.set_rc(Joystick.Yaw, 1900)
+        stick_start = self.get_sim_time()
+        self.rtl_watch(
+            lambda depth, distance: self.get_sim_time_cached() - stick_start > 5,
+            check=check_line,
+            heading_check=check_leg_yaw_stick,
+            timeout=30,
+        )
+        self.set_rc(Joystick.Yaw, 1500)
+        self.progress(f"Maximum heading change with yaw stick on the way home: {max_held_heading_change:.1f}deg")
+
+        self.rtl_watch(
+            lambda depth, distance: self.rtl_text_seen("RTL: arrived"),
+            check=check_line,
+            heading_check=check_track_heading,
+            timeout=180,
+        )
+        self.progress(f"Maximum error from straight line: {max_line_error:.2f}")
+        self.progress(f"Maximum heading error from bearing to home: {max_track_heading_error:.1f}deg")
+        arrival_heading = self.assert_receive_message('GLOBAL_POSITION_INT').hdg * 0.01
+        max_held_heading_change = 0
+
+        def check_hold_heading(distance, heading, bearing):
+            check_heading_held(heading, arrival_heading)
+
+        depth, distance = self.rtl_watch(
+            lambda depth, distance: depth > -0.5,
+            check=check_line,
+            heading_check=check_hold_heading,
+            timeout=30,
+        )
+        if distance > wp_radius + 1:
+            raise NotAchievedException(f"Arrived {distance:.2f}m from home")
+
+        def check_hold(depth, distance):
+            if depth < -0.5:
+                raise NotAchievedException(f"Left the surface: depth={depth:.2f}m")
+            if distance > wp_radius + 1:
+                raise NotAchievedException(f"Drifted {distance:.2f}m from home")
+
+        self.progress("Checking position and heading are held at the surface at home, with and without yaw stick")
+        for yaw_pwm in 1900, 1500:
+            self.set_rc(Joystick.Yaw, yaw_pwm)
+            hold_start = self.get_sim_time()
+            self.rtl_watch(
+                lambda depth, distance: self.get_sim_time_cached() - hold_start > 5,
+                check=check_hold,
+                heading_check=check_hold_heading,
+                timeout=30,
+            )
+        self.progress(f"Maximum heading change from arrival heading {arrival_heading:.0f}: {max_held_heading_change:.1f}deg")
+        if self.rtl_text_count("RTL: returning") != 1 or self.rtl_text_seen("RTL: surfacing"):
+            raise NotAchievedException("Did not return in a straight line")
+        self.assert_mode(6)
+        self.disarm_vehicle()
+        self.context_pop()
+
+    def RTLSurfaceFirst(self):
+        '''Test RTL surfacing to get a position before returning at the surface'''
+        self.context_push()
+        wp_radius = self.get_parameter('WP_RADIUS_M')
+        self.rtl_start(-10, 30)
+
+        self.progress("Disabling GPS and waiting for EKF to lose position")
+        self.set_parameter('SIM_GPS1_ENABLE', 0)
+        self.wait_ekf_flags(0, mavutil.mavlink.ESTIMATOR_POS_HORIZ_ABS, timeout=30)
+
+        self.progress("Checking RTL is refused without position")
+        self.run_cmd(
+            mavutil.mavlink.MAV_CMD_DO_SET_MODE,
+            p1=mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
+            p2=6,
+            want_result=mavutil.mavlink.MAV_RESULT_FAILED,
+        )
+        self.wait_statustext("RTL requires position", check_context=True)
+        self.assert_mode('ALT_HOLD')
+
+        self.set_parameter('RTL_OPTIONS', 1)
+        start = self.assert_receive_message('SIMSTATE')
+        self.change_mode(6)
+        self.wait_statustext("RTL: surfacing", check_context=True)
+
+        def check_ascent(depth, distance):
+            if distance > 3:
+                raise NotAchievedException(f"Drifted {distance:.2f}m during ascent")
+
+        self.rtl_watch(lambda depth, distance: depth > -0.5, check=check_ascent, reference=start, timeout=60)
+        if self.rtl_text_seen("RTL: returning"):
+            raise NotAchievedException("Returned before position was restored")
+
+        self.progress("Re-enabling GPS at the surface and checking position is held until returning")
+        start = self.assert_receive_message('SIMSTATE')
+        self.set_parameter('SIM_GPS1_ENABLE', 1)
+        max_drift = 0
+
+        def check_wait(depth, distance):
+            nonlocal max_drift
+            if distance > 3:
+                raise NotAchievedException(f"Drifted {distance:.2f}m waiting for position")
+            max_drift = max(max_drift, distance)
+
+        self.rtl_watch(
+            lambda depth, distance: self.rtl_text_seen("RTL: returning"),
+            check=check_wait,
+            reference=start,
+            timeout=60,
+        )
+        self.progress(f"Maximum drift waiting for position: {max_drift:.2f}m")
+        self.rtl_wait_arrived_at_surface(wp_radius)
+        if self.rtl_text_count("RTL: returning") != 1:
+            raise NotAchievedException("Returned more than once")
+        self.assert_mode(6)
+        self.disarm_vehicle()
+        self.context_pop()
+
+    def RTLPositionLost(self):
+        '''Test RTL surfacing and returning at the surface when position is lost'''
+        self.context_push()
+        wp_radius = self.get_parameter('WP_RADIUS_M')
+        self.rtl_start(-10, 35)
+
+        start_distance = self.distance_to_home()
+        self.change_mode(6)
+        self.wait_statustext("RTL: returning$", regex=True, check_context=True)
+        self.rtl_watch(lambda depth, distance: distance < start_distance - 5, timeout=60)
+
+        self.progress("Disabling GPS during the return")
+        self.set_parameter('SIM_GPS1_ENABLE', 0)
+        self.wait_statustext("RTL: surfacing", check_context=True, timeout=60)
+        self.rtl_watch(lambda depth, distance: depth > -0.5, timeout=60)
+        if self.rtl_text_count("RTL: returning") != 1:
+            raise NotAchievedException("Returned before position was restored")
+
+        self.progress("Re-enabling GPS at the surface")
+        self.set_parameter('SIM_GPS1_ENABLE', 1)
+        self.rtl_watch(lambda depth, distance: self.rtl_text_count("RTL: returning") >= 2, timeout=60)
+        self.rtl_wait_arrived_at_surface(wp_radius)
+        self.assert_mode(6)
+        self.disarm_vehicle()
+        self.context_pop()
+
+    def RTLAlreadyHome(self):
+        '''Test RTL ascends straight away when already at home, and MAV_CMD_NAV_RETURN_TO_LAUNCH'''
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.context_set_message_rate_hz('SIMSTATE', 10)
+        wp_radius = self.get_parameter('WP_RADIUS_M')
+        self.dive(-5, mode='ALT_HOLD')
+
+        distance = self.distance_to_home()
+        if distance > wp_radius:
+            raise NotAchievedException(f"Not within WP_RADIUS_M of home: {distance:.2f}m")
+        self.change_mode(6)
+        self.wait_statustext("RTL: returning", check_context=True)
+
+        def check_ascent(depth, distance):
+            if distance > 3:
+                raise NotAchievedException(f"Drifted {distance:.2f}m from home during ascent")
+
+        self.rtl_watch(lambda depth, distance: depth > -0.5, check=check_ascent, timeout=60)
+        self.wait_statustext("RTL: arrived", check_context=True, timeout=30)
+        if self.rtl_text_count("RTL: returning") != 1 or self.rtl_text_seen("RTL: surfacing"):
+            raise NotAchievedException("Did not ascend straight to the surface at home")
+
+        for cmd in self.run_cmd, self.run_cmd_int:
+            self.change_mode('ALT_HOLD')
+            cmd(mavutil.mavlink.MAV_CMD_NAV_RETURN_TO_LAUNCH)
+            self.assert_mode(6)
+        self.disarm_vehicle()
+        self.context_pop()
+
+    def rtl_manual_yaw(self):
+        '''yaw about 90 degrees with the stick in MANUAL and return the settled heading'''
+        heading = self.assert_receive_message('GLOBAL_POSITION_INT').hdg * 0.01
+        self.set_rc(Joystick.Yaw, 1700)
+        self.wait_heading((heading + 90) % 360, accuracy=10, timeout=60)
+        self.set_rc(Joystick.Yaw, 1500)
+        self.delay_sim_time(3, reason="yaw to settle")
+        return self.assert_receive_message('GLOBAL_POSITION_INT').hdg * 0.01
+
+    def RTLFromManual(self):
+        '''Test RTL starts from the current heading when entered from MANUAL'''
+        self.context_push()
+        self.context_collect('STATUSTEXT')
+        self.context_set_message_rate_hz('GLOBAL_POSITION_INT', 10)
+        self.context_set_message_rate_hz('SIMSTATE', 10)
+        self.change_mode('MANUAL')
+        self.wait_ready_to_arm()
+        self.arm_vehicle()
+        arming_heading = self.assert_receive_message('GLOBAL_POSITION_INT').hdg * 0.01
+
+        self.progress("Yawing in MANUAL at home, then RTL")
+        pre_rtl_heading = self.rtl_manual_yaw()
+        self.progress(f"Arming heading {arming_heading:.0f}, heading entering RTL {pre_rtl_heading:.0f}")
+        self.change_mode(6)
+        self.wait_statustext("RTL: returning", check_context=True)
+        max_change = 0
+
+        def check_heading_held(distance, heading, bearing):
+            nonlocal max_change
+            change = self.heading_delta(heading, pre_rtl_heading)
+            if change > 10:
+                raise NotAchievedException(
+                    f"Heading changed from {pre_rtl_heading:.0f} to {heading:.0f} (arming heading {arming_heading:.0f})"
+                )
+            max_change = max(max_change, change)
+
+        rtl_start = self.get_sim_time()
+        self.rtl_watch(
+            lambda depth, distance: self.get_sim_time_cached() - rtl_start > 10,
+            heading_check=check_heading_held,
+            timeout=30,
+        )
+        self.progress(f"Maximum heading change in RTL at home: {max_change:.1f}deg")
+
+        self.progress("Driving away from home, yawing in MANUAL, then RTL")
+        self.dive(-5, mode='ALT_HOLD')
+        self.set_rc(Joystick.Forward, 1800)
+        self.wait_distance_to_home(25, 45, timeout=120, use_cached_home=False)
+        self.set_rc(Joystick.Forward, 1500)
+        self.delay_sim_time(3, reason="vehicle to stop")
+        self.change_mode('MANUAL')
+        pre_rtl_heading = self.rtl_manual_yaw()
+        bearing = self.rtl_bearing(self.assert_receive_message('SIMSTATE'), self.poll_home_position())
+        turn = (bearing - pre_rtl_heading + 180) % 360 - 180
+        self.progress(f"Heading entering RTL {pre_rtl_heading:.0f}, bearing to home {bearing:.0f}")
+        if abs(turn) < 30 or abs(turn) > 150:
+            raise NotAchievedException(f"Turn to home of {turn:.0f}deg does not show the turn direction")
+        self.change_mode(6)
+        max_away = 0
+
+        def check_turn_to_home(distance, heading, bearing):
+            nonlocal max_away
+            away = -math.copysign(1, turn) * ((heading - pre_rtl_heading + 180) % 360 - 180)
+            if away > 5:
+                raise NotAchievedException(
+                    f"Turned {away:.0f}deg away from home: heading={heading:.0f} entering RTL={pre_rtl_heading:.0f}"
+                )
+            max_away = max(max_away, away)
+
+        rtl_start = self.get_sim_time()
+        self.rtl_watch(
+            lambda depth, distance: self.get_sim_time_cached() - rtl_start > 5,
+            heading_check=check_turn_to_home,
+            timeout=30,
+        )
+        self.progress(f"Maximum turn away from home entering RTL: {max_away:.1f}deg")
+        if self.rtl_text_count("RTL: returning") < 2:
+            raise NotAchievedException("Did not start returning")
+        self.disarm_vehicle()
+        self.context_pop()
+
+    def RTLSpeed(self):
+        '''Test RTL_SPEED_MS sets the return speed'''
+        self.context_push()
+        self.set_parameter('RTL_SPEED_MS', 0.5)
+        self.rtl_start(-5, 15)
+        self.change_mode(6)
+        self.wait_statustext("RTL: returning$", regex=True, check_context=True)
+        self.delay_sim_time(5, reason="vehicle to reach RTL speed")
+        start = self.assert_receive_message('SIMSTATE')
+        tstart = self.get_sim_time_cached()
+        self.delay_sim_time(10, reason="measuring speed")
+        end = self.assert_receive_message('SIMSTATE')
+        speed = self.get_distance_int(start, end) / (self.get_sim_time_cached() - tstart)
+        self.progress(f"Horizontal speed with RTL_SPEED_MS=0.5: {speed:.2f}m/s")
+        if speed < 0.35 or speed > 0.55:
+            raise NotAchievedException(f"Returning at {speed:.2f}m/s, want 0.5m/s")
+        self.wait_statustext("RTL: arrived", check_context=True, timeout=60)
+        self.disarm_vehicle()
+        self.context_pop()
+
+    def RTLSurfaceStall(self):
+        '''Test RTL returns when the depth sensor reads deeper than SURFACE_DEPTH at the surface'''
+        self.context_push()
+        wp_radius = self.get_parameter('WP_RADIUS_M')
+        self.rtl_start(-5, 20)
+        self.set_parameters({
+            'RTL_OPTIONS': 1,
+            'SIM_BARO_GLITCH': -1.5,
+            'SIM_BAR2_GLITCH': -1.5,
+        })
+        self.change_mode(6)
+        self.wait_statustext("RTL: surfacing", check_context=True)
+        self.wait_statustext("RTL: assuming surfaced", check_context=True, timeout=60)
+        self.wait_statustext("RTL: returning", check_context=True, timeout=60)
+        if self.rtl_text_seen("RTL: waiting for position"):
+            raise NotAchievedException("Waiting for position with a good position")
+        self.wait_statustext("RTL: arrived", check_context=True, timeout=180)
+        _, distance = self.rtl_watch(lambda depth, distance: True)
+        if distance > wp_radius + 1:
+            raise NotAchievedException(f"Arrived {distance:.2f}m from home")
+        self.disarm_vehicle()
+        self.context_pop()
+        # removing the depth sensor offset steps the EKF height
+        self.reboot_sitl()
+
+    def RTLShallowDepthReading(self):
+        '''Test RTL surfaces when the depth sensor reads shallower than the truth and there is no position underwater'''
+        self.context_push()
+        wp_radius = self.get_parameter('WP_RADIUS_M')
+        self.context_set_message_rate_hz('SIM_STATE', 10)
+
+        # disarmed, the positively buoyant vehicle floats at the true surface
+        self.wait_ready_to_arm()
+        tstart = self.get_sim_time()
+        last_alt = self.assert_receive_message('SIM_STATE').alt
+        while True:
+            self.delay_sim_time(2, reason="vehicle to float still at the surface")
+            surface_alt = self.assert_receive_message('SIM_STATE').alt
+            if abs(surface_alt - last_alt) < 0.02:
+                break
+            if self.get_sim_time_cached() - tstart > 60:
+                self.progress(
+                    f"SIM_STATE.alt not settling at the surface ({last_alt:.2f}m then {surface_alt:.2f}m), using the latest"
+                )
+                break
+            last_alt = surface_alt
+        self.progress(f"True surface at SIM_STATE.alt={surface_alt:.2f}m")
+
+        self.rtl_start(-5, 20)
+        self.progress("Biasing the depth sensor 0.5m shallow, disabling GPS and waiting for EKF to lose position")
+        self.set_parameters({
+            'RTL_OPTIONS': 1,
+            'SIM_BARO_GLITCH': 0.5,
+            'SIM_BAR2_GLITCH': 0.5,
+            'SIM_GPS1_ENABLE': 0,
+        })
+        self.wait_ekf_flags(0, mavutil.mavlink.ESTIMATOR_POS_HORIZ_ABS, timeout=30)
+        self.change_mode(6)
+        self.wait_statustext("RTL: surfacing", check_context=True)
+        self.wait_statustext("RTL: waiting for position", check_context=True, timeout=60)
+
+        self.progress("Watching the true depth without position")
+        shallowest = None
+        tstart = self.get_sim_time()
+        last_progress = tstart
+        while True:
+            now = self.get_sim_time_cached()
+            if now - tstart > 25:
+                break
+            true_depth = self.assert_receive_message('SIM_STATE').alt - surface_alt
+            shallowest = true_depth if shallowest is None else max(shallowest, true_depth)
+            if now - last_progress >= 5:
+                self.progress(f"true depth={true_depth:.2f}m shallowest={shallowest:.2f}m")
+                last_progress = now
+        self.progress(f"Shallowest true depth without position: {shallowest:.2f}m")
+        if shallowest < -0.25:
+            raise NotAchievedException(f"Did not reach the true surface without position: shallowest={shallowest:.2f}m")
+        if self.rtl_text_seen("RTL: returning"):
+            raise NotAchievedException("Returned without position")
+        if self.rtl_text_count("RTL: climbing without position") != 1:
+            raise NotAchievedException("Did not start climbing without position exactly once")
+
+        self.progress("Re-enabling GPS at the surface")
+        self.set_parameter('SIM_GPS1_ENABLE', 1)
+        self.wait_statustext("RTL: returning", check_context=True, timeout=60)
+        self.wait_statustext("RTL: arrived", check_context=True, timeout=180)
+        _, distance = self.rtl_watch(lambda depth, distance: True)
+        if distance > wp_radius + 1:
+            raise NotAchievedException(f"Arrived {distance:.2f}m from home")
+        self.disarm_vehicle()
+        self.context_pop()
+        # removing the depth sensor offset steps the EKF height
+        self.reboot_sitl()
+
     def tests(self):
         '''return list of all tests'''
         ret = super(AutoTestSub, self).tests()
@@ -1986,6 +2489,14 @@ class AutoTestSub(vehicle_test_suite.TestSuite):
             self.IgnoreGPSDrift,
             self.GuidedPosVelAccel,
             self.GuidedAboveTerrain,
+            self.RTL,
+            self.RTLSurfaceFirst,
+            self.RTLPositionLost,
+            self.RTLAlreadyHome,
+            self.RTLFromManual,
+            self.RTLSpeed,
+            self.RTLSurfaceStall,
+            self.RTLShallowDepthReading,
         ])
 
         return ret
