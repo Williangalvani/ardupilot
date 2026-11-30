@@ -49,6 +49,9 @@ Mode *Sub::mode_from_mode_num(const Mode::Number mode)
     case Mode::Number::GUIDED:
         ret = &mode_guided;
         break;
+    case Mode::Number::RTL:
+        ret = &mode_rtl;
+        break;
     case Mode::Number::CIRCLE:
         ret = &mode_circle;
         break;

@@ -27,6 +27,7 @@ void GCS_Sub::update_vehicle_sensor_status_flags()
     switch (sub.control_mode) {
     case Mode::Number::ALT_HOLD:
     case Mode::Number::AUTO:
+    case Mode::Number::RTL:
     case Mode::Number::GUIDED:
     case Mode::Number::CIRCLE:
     case Mode::Number::SURFACE:

@@ -36,6 +36,7 @@ public:
         ALT_HOLD =      2,  // manual angle with automatic depth/throttle
         AUTO =          3,  // fully automatic waypoint control using mission commands
         GUIDED =        4,  // fully automatic fly to coordinate or fly at velocity/direction using GCS immediate commands
+        RTL =           6,  // automatic return to home at the surface
         CIRCLE =        7,  // automatic circular flight with automatic throttle
         SURFACE =       9,  // automatically return to surface, pilot maintains horizontal control
         POSHOLD =      16,  // automatic position hold with manual override, with automatic throttle
@@ -322,6 +323,69 @@ private:
     void auto_nav_guided_run();
     void auto_loiter_run();
     void auto_terrain_recover_run();
+};
+
+
+class ModeRTL : public Mode
+{
+
+public:
+    // need a constructor for parameters
+    ModeRTL(void);
+
+    virtual void run() override;
+
+    bool init(bool ignore_checks) override;
+    bool requires_GPS() const override { return false; }
+    bool requires_altitude() const override { return true; }
+    bool allows_arming(bool from_gcs) const override { return true; }
+    bool is_autopilot() const override { return true; }
+
+    static const struct AP_Param::GroupInfo var_info[];
+
+protected:
+
+    const char *name() const override { return "RTL"; }
+    const char *name4() const override { return "RTL "; }
+    Mode::Number number() const override { return Mode::Number::RTL; }
+
+private:
+
+    enum class Option : int32_t {
+        SurfaceFirst    = (1U << 0),
+    };
+    bool option_is_set(Option option) const { return (options & int32_t(option)) != 0; }
+
+    enum class State : uint8_t {
+        RETURN,     // straight line to the surface at home, then hold there
+        SURFACE,    // ascend and hold at the surface until position is good
+    };
+
+    void set_initial_state();
+    void set_state(State new_state);
+    void update_state();
+    bool start_leg();
+    void run_leg(float &lateral_out, float &forward_out);
+    void update_track_heading();
+    bool within_home_radius() const;
+    bool reached_surface_at_home() const;
+    bool stopped_ne() const;
+    void hold_position_ne(float &lateral_out, float &forward_out);
+    void limit_surface_throttle();
+
+    AP_Int32 options;
+    AP_Float speed_ms;
+
+    State state;
+    bool restart;               // select the initial state on the next armed run
+    bool arrived;               // "RTL: arrived" has been sent
+    float heading_cd;           // target heading
+    bool surfaced;              // SURFACE has reached the surface
+    bool climbing;              // SURFACE is climbing open loop without position, ignoring depth
+    uint32_t surface_stall_start_ms;
+    uint32_t position_ok_start_ms;
+    uint32_t last_position_ok_ms;
+    uint32_t last_wait_text_ms;
 };
 
 
