@@ -116,6 +116,7 @@ public:
     friend class ModeGuided;
     friend class ModePoshold;
     friend class ModeAuto;
+    friend class ModeRTL;
     friend class ModeCircle;
     friend class ModeSurface;
     friend class ModeMotordetect;
@@ -605,6 +606,7 @@ private:
     ModeAlthold mode_althold;
     ModeAuto mode_auto;
     ModeGuided mode_guided;
+    ModeRTL mode_rtl;
     ModePoshold mode_poshold;
     ModeCircle mode_circle;
     ModeSurface mode_surface;

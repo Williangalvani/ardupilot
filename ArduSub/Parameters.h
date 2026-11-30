@@ -405,6 +405,8 @@ public:
 
     // Used to track parameter conversions
     AP_Int8 param_conversion_increment;
+
+    void *mode_rtl_ptr;
 };
 
 extern const AP_Param::Info        var_info[];

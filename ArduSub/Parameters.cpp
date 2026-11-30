@@ -116,7 +116,7 @@ const AP_Param::Info Sub::var_info[] = {
     // @Param: FLTMODE1
     // @DisplayName: Flight Mode 1
     // @Description: Flight mode when pwm of Flightmode channel(FLTMODE_CH) is <= 1230
-    // @Values: 0:Stabilize,1:Acro,2:AltHold,3:Auto,4:Guided,7:Circle,9:Surface,16:PosHold,19:Manual,20:Motor Detect,21:SurfTrak
+    // @Values: 0:Stabilize,1:Acro,2:AltHold,3:Auto,4:Guided,6:RTL,7:Circle,9:Surface,16:PosHold,19:Manual,20:Motor Detect,21:SurfTrak
     // @User: Standard
     GARRAY(flight_modes, 0, "FLTMODE1", (uint8_t)FLIGHT_MODE_1),
 
@@ -772,13 +772,18 @@ const AP_Param::GroupInfo ParametersG2::var_info[] = {
     // This allows one time conversion while allowing user to flash between versions with and without converted params
     AP_GROUPINFO_FLAGS("PARM_FMT_VER", 24, ParametersG2, param_conversion_increment, 0, AP_PARAM_FLAG_HIDDEN),
 
+    // @Group: RTL_
+    // @Path: ../ArduSub/mode_rtl.cpp
+    AP_SUBGROUPPTR(mode_rtl_ptr, "RTL_", 25, ParametersG2, ModeRTL),
+
     AP_GROUPEND
 };
 
 /*
   constructor for g2 object
  */
-ParametersG2::ParametersG2()
+ParametersG2::ParametersG2() :
+    mode_rtl_ptr(&sub.mode_rtl)
 {
     AP_Param::setup_object_defaults(this, var_info);
 }
