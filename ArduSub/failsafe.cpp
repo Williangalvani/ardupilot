@@ -175,7 +175,20 @@ void Sub::failsafe_pilot_input_check()
         return;
     }
 
-    if (AP_HAL::millis() < failsafe.last_pilot_input_ms + g.failsafe_pilot_input_timeout * 1000.0f) {
+    uint32_t last_pilot_input_ms = failsafe.last_pilot_input_ms;
+    if (last_pilot_input_ms == 0) {
+        // no pilot input has been received since boot. A disarmed
+        // vehicle that has never had a pilot is not in failsafe, but
+        // an armed one still needs protecting, so time out from arming
+        const uint64_t arm_time_us = arming.arm_time_us();
+        if (arm_time_us == 0) {
+            failsafe.pilot_input = false;
+            return;
+        }
+        last_pilot_input_ms = arm_time_us / 1000;
+    }
+
+    if (AP_HAL::millis() < last_pilot_input_ms + g.failsafe_pilot_input_timeout * 1000.0f) {
         failsafe.pilot_input = false; // We've received an update from the pilot within the timeout period
         return;
     }

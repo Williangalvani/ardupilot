@@ -68,10 +68,16 @@ void Sub::read_radio()
 { 
     const uint32_t tnow_ms = AP_HAL::millis();
 
+    // the first input read is the neutral overrides set by
+    // init_rc_in(), which are not pilot input
+    const bool seen_rc_input = rc().has_ever_seen_rc_input();
+
     if (rc().read_input()) {
         //got valid input
         last_radio_update_ms = tnow_ms;
-        failsafe.last_pilot_input_ms = tnow_ms;
+        if (seen_rc_input) {
+            failsafe.last_pilot_input_ms = tnow_ms;
+        }
         set_throttle_and_failsafe(channel_throttle->get_radio_in());
         return;
     }
