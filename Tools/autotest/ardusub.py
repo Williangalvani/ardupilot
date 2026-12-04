@@ -354,6 +354,80 @@ class AutoTestSub(vehicle_test_suite.TestSuite):
 
         self.set_rc_default()
 
+    def PilotInputFailsafeBoot(self):
+        '''Check the pilot input failsafe only runs once pilot input has been received'''
+        self.set_parameters({
+            "MAV_GCS_SYSID": self.mav.source_system,
+            "FS_PILOT_INPUT": 2,  # disarm
+        })
+        fs_timeout = self.get_parameter("FS_PILOT_TIMEOUT")
+
+        def send_manual_control(duration, arm_at=None):
+            '''send MANUAL_CONTROL for duration seconds, arming arm_at seconds in'''
+            tstart = self.get_sim_time()
+            count = 0
+            while self.get_sim_time_cached() - tstart < duration:
+                count += 1
+                self.mav.mav.manual_control_send(
+                    1,  # target system
+                    0,  # forward
+                    0,  # lateral
+                    500,  # throttle
+                    0,  # yaw
+                    0,  # buttons
+                )
+                if arm_at is not None and self.get_sim_time_cached() - tstart > arm_at:
+                    self.send_cmd(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, p1=1)
+                    arm_at = None
+                self.get_sim_time(drain_mav=False)
+            self.progress(f"Sent {count} MANUAL_CONTROL in {duration}s")
+
+        self.context_collect("STATUSTEXT")
+
+        try:
+            # SITL simulates RC receiver frames, which count as pilot
+            # input, even when nothing is sent to its RC input port
+            self.set_parameter("SIM_RC_FAIL", 1)  # no pulses
+
+            self.start_subtest("Failsafe fires once pilot input has stopped")
+            send_manual_control(2)
+            self.wait_statustext("Lost manual control", check_context=True)
+
+            self.start_subtest("No failsafe on a boot without pilot input")
+            self.context_clear_collection("STATUSTEXT")
+            self.reboot_sitl()
+            self.wait_ready_to_arm()
+            while self.get_sim_time() < fs_timeout + 3:
+                pass
+            if self.statustext_in_collections("Lost manual control") is not None:
+                raise NotAchievedException("Pilot input failsafe ran with no pilot input since boot")
+            m = self.assert_receive_message('HEARTBEAT')
+            if m.system_status == mavutil.mavlink.MAV_STATE_CRITICAL:
+                raise NotAchievedException("Vehicle is CRITICAL with no pilot input since boot")
+
+            self.start_subtest("Failsafe fires when armed without ever having had pilot input")
+            self.arm_vehicle()
+            tarmed = self.get_sim_time()
+            self.wait_statustext("Lost manual control", check_context=True, timeout=fs_timeout + 5)
+            self.wait_disarmed(timeout=5)
+            delta = self.get_sim_time() - tarmed
+            self.progress(f"Disarmed {delta:.1f}s after arming")
+            if delta < fs_timeout - 0.5:
+                raise NotAchievedException(f"Failsafe fired {delta:.1f}s after arming, before FS_PILOT_TIMEOUT")
+
+            self.start_subtest("Failsafe fires once pilot input stops after arming")
+            self.context_clear_collection("STATUSTEXT")
+            self.wait_ready_to_arm()
+            send_manual_control(4, arm_at=2)
+            if not self.armed():
+                raise NotAchievedException("Vehicle did not stay armed while receiving pilot input")
+            self.wait_statustext("Lost manual control", check_context=True, timeout=fs_timeout + 5)
+            self.wait_disarmed(timeout=5)
+        finally:
+            if self.armed():
+                self.disarm_vehicle(force=True)
+            self.set_parameter("SIM_RC_FAIL", 0)
+
     # Tests actions and logic behind the radio failsafe
     def ThrottleFailsafe(self):
         '''Test RC and RC Failsafe'''
@@ -1941,6 +2015,7 @@ class AutoTestSub(vehicle_test_suite.TestSuite):
             self.DiveManual,
             self.SIMCompare,
             self.GCSFailsafe,
+            self.PilotInputFailsafeBoot,
             self.MANUAL_CONTROL,
             self.ThrottleFailsafe,
             self.AltitudeHold,
